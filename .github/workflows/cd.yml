@@ -1,0 +1,96 @@
+name: CD
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "backend/**"
+      - "frontend/**"
+      - "infra/**"
+      - ".github/workflows/cd.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cd-staging
+  cancel-in-progress: false
+
+jobs:
+  build-and-push:
+    name: Build and push images
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Build and push backend image
+        run: >-
+          az acr build
+          --registry "${{ vars.ACR_NAME }}"
+          --image "trovexa-api:${{ github.sha }}"
+          --image "trovexa-api:latest"
+          ./backend
+      - name: Build and push frontend image
+        run: >-
+          az acr build
+          --registry "${{ vars.ACR_NAME }}"
+          --image "trovexa-web:${{ github.sha }}"
+          --image "trovexa-web:latest"
+          ./frontend
+
+  deploy-staging:
+    name: Deploy staging
+    runs-on: ubuntu-latest
+    needs: build-and-push
+    environment: staging
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      ARM_USE_OIDC: "true"
+      ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      TF_IN_AUTOMATION: "true"
+    defaults:
+      run:
+        working-directory: infra/terraform/environments/staging
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
+      - name: Configure remote state
+        run: |
+          cat > backend.tf <<'EOF'
+          terraform {
+            backend "azurerm" {}
+          }
+          EOF
+          terraform init -input=false \
+            -backend-config="resource_group_name=${{ vars.TF_STATE_RESOURCE_GROUP }}" \
+            -backend-config="storage_account_name=${{ vars.TF_STATE_STORAGE_ACCOUNT }}" \
+            -backend-config="container_name=${{ vars.TF_STATE_CONTAINER }}" \
+            -backend-config="use_azuread_auth=true" \
+            -backend-config="key=staging.tfstate"
+      - name: Apply
+        run: terraform apply -auto-approve -input=false -var="image_tag=${{ github.sha }}"
+      - name: Restart App Service
+        working-directory: .
+        run: |
+          APP_NAME="$(terraform -chdir=infra/terraform/environments/staging output -raw app_service_name)"
+          RESOURCE_GROUP="$(terraform -chdir=infra/terraform/environments/staging output -raw resource_group_name)"
+          az webapp restart --resource-group "$RESOURCE_GROUP" --name "$APP_NAME"
